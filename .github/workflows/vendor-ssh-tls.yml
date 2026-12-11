@@ -31,12 +31,15 @@ jobs:
       - name: Clone the trees at the pinned commits
         run: |
           set -e
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
           git config --global url."https://github.com/".insteadOf "git@github.com:"
           git rm -r --cached -q hiddify-sing-box ray2sing || true
           rm -rf hiddify-sing-box ray2sing .gitmodules
           git clone -q "$SINGBOX_URL" hiddify-sing-box
           git -C hiddify-sing-box checkout -q "$SINGBOX_SHA"
-          git -C hiddify-sing-box submodule update --init --recursive -q || true
+          # nested submodules carry files the Go code embeds (soar's data/ranges, dnspool's
+          # resolvers_by_country.json): without them the core does not compile
+          git -C hiddify-sing-box submodule update --init --recursive
           git clone -q "$RAY2SING_URL" ray2sing
           git -C ray2sing checkout -q "$RAY2SING_SHA"
           echo "SINGBOX_HEAD=$(git -C hiddify-sing-box rev-parse HEAD)"
@@ -52,6 +55,12 @@ jobs:
           echo "== ray2sing $(git -C ray2sing rev-parse HEAD)"
           git -C ray2sing status --porcelain
           sha256sum hiddify-sing-box/option/ssh.go hiddify-sing-box/protocol/ssh/outbound.go ray2sing/ray2sing/ssh.go
+
+      - name: The embedded data files are present
+        run: |
+          set -e
+          ls hiddify-sing-box/common/dnspool/resolvers_by_country.json
+          ls hiddify-sing-box/replace/soar/data/ranges/*.txt | head -3
 
       - name: Strip every git dir and submodule file, then commit plain files
         run: |

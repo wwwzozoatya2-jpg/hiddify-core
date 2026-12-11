@@ -1,0 +1,50 @@
+name: Vendor submodules with the SSH-over-TLS patch
+
+# Turns the two submodules into plain directories in this fork, with one change: the SSH outbound
+# gains a TLS layer, used only when the link asks for it. Everything else stays at the pinned
+# commit, and the run prints the proof: the submodule HEADs, the changed-file list, and the
+# sha256 of every file this touched.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  vendor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Submodules at the pinned commits
+        run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule sync --recursive
+          git submodule update --init --recursive
+          echo "SINGBOX_HEAD=$(git -C hiddify-sing-box rev-parse HEAD)"
+          echo "RAY2SING_HEAD=$(git -C ray2sing rev-parse HEAD)"
+
+      - name: Apply the SSH-over-TLS patch
+        run: python3 .github/workflows/patch_ssh_tls.py
+
+      - name: Prove only the intended files changed
+        run: |
+          echo "== sing-box HEAD $(git -C hiddify-sing-box rev-parse HEAD)"
+          git -C hiddify-sing-box status --porcelain
+          echo "== ray2sing HEAD $(git -C ray2sing rev-parse HEAD)"
+          git -C ray2sing status --porcelain
+          sha256sum hiddify-sing-box/option/ssh.go hiddify-sing-box/protocol/ssh/outbound.go
+
+      - name: Vendor the trees and commit
+        run: |
+          set -e
+          git rm --cached -r -q hiddify-sing-box ray2sing
+          rm -rf hiddify-sing-box/.git ray2sing/.git .gitmodules
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Vendor the submodules at their pinned commits, with SSH-over-TLS in the SSH outbound"
+          git push
+          echo "vendored commit $(git rev-parse HEAD)"

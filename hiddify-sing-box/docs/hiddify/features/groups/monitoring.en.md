@@ -1,0 +1,205 @@
+# Monitoring
+
+[فارسی](monitoring.fa.md) · [All Hiddify features](../../index.md)
+
+Monitoring tests every outbound and endpoint in the background: it measures the delay through
+each one and finds the IP address and country it exits from. Groups such as the
+[balancer](balancer.en.md) choose members from these results, and the app shows them. It is
+always on. Its settings are the `monitoring` field of the `experimental` block.
+
+## Why use it
+
+- Groups that use it share one test schedule for the whole config.
+- You see the exit IP address, country and provider of each server, not only its delay.
+- Tests run only while you use the connection, so an idle device does not keep testing.
+- Results are saved, so groups can make a choice right after start, before new tests finish.
+
+## How it gets past filtering
+
+It does not. It finds out which outbounds work, so groups can avoid the blocked ones.
+
+## How it works
+
+### What is tested
+
+- Every outbound and endpoint is tested, except groups. A test opens the URL test address
+  through the outbound and measures the delay, as the URL test group does. A test that fails or
+  takes longer than `url_test_timeout` marks the outbound as failed.
+- A group's result is the result of its selected member. When it has none, it is the best
+  result among its members.
+- After a successful test, monitoring asks an IP information service, through the same outbound,
+  for the exit IP address, country, region, city and network. It does this when the outbound
+  has no IP information yet, or only information loaded from the cache. If that request is
+  faster than the URL test, its time becomes the delay.
+- An outbound that dials through a detour is tested, for its delay and its IP, only once the
+  outbound the detour leads to (for a group, its selected member) has a result of this run and
+  is not being tested again. Before that, its test would fail or measure a path that is about to
+  change.
+- An outbound whose server sends every connection to one fixed target ([DNSTT](../protocols/dnstt.en.md),
+  [MasterDNS](../protocols/masterdns.en.md) in `tcp` mode) and that no group lists serves only as
+  the detour of the SOCKS or SSH outbound in front of it. It is tested by opening a connection to
+  that target, without an IP lookup: the delay is the time that took, and a failure says why the
+  tunnel cannot open one. A URL test through it would reach that SOCKS or SSH server, which
+  closes the connection at the HTTP request, so it failed with `EOF` however well the tunnel
+  worked. The outbound in front is URL tested as usual, and that test measures the whole path.
+  One that a group lists is URL tested still.
+
+### When tests run
+
+- Tests start with sing-box. First, the outbound each group's selection leads to (a selector's
+  pick, a balancer's current member, through nested groups) is tested ahead of everything else:
+  the ping the user looks at shows at once. Then tests run in cycles every `interval`. Each
+  cycle tests the outbounds whose result is older than `interval` or marked for testing, fastest
+  first (by the last result, cached or not), `workers` at a time. The members never tested take
+  every other place among the ones that answered (10 ms, new, 12 ms, new, ...), and the ones
+  that failed, in this run or the last one, come last. So the first cycle tests last run's fastest member first, and a group on that member confirms it before the others arrive,
+  and a large subscription's new members are not left until after a cycle of timeouts.
+- When no connection has gone through sing-box for `idle_timeout`, testing stops. The next
+  connection starts it again.
+- An outbound that is not ready yet, for example Psiphon still connecting, or whose detour has no
+  result yet, is skipped and tried again 3 seconds later. After 10 tries it is tested anyway.
+- When an outbound works after failing, the outbounds already tested through it are tested
+  again.
+- Some events test at once: a connection that fails through a balancer member, a selector that
+  switches to another outbound (the new selection is tested, and so are the outbounds that
+  depend on the selector), or an outbound that finished connecting, such as Psiphon or DNSTT.
+  Such a test runs right away, beside the cycle's tests, not behind them: it does not wait for
+  one of the `workers`, which a cycle of timeouts can hold for seconds. Its result reaches the
+  groups' subscribers at once, past `debounce_window`.
+- A test asked for is one attempt, one ping, with marks `on_demand_timeouts` (2 s, 4 s and
+  10 s unless set). The last mark is its deadline; the others only tell the app how it goes with
+  no answer yet: the one before the deadline shows the outbound as unavailable for now, the
+  earlier ones as being tested (delay 0, unless it shows as untested already). Both come marked
+  `Tentative`, which hiddify-core does not count as a failed proxy in its connection state. An
+  outbound that worked in this run starts at the second mark: it keeps its result until it shows
+  as unavailable for now. The answer shows at once, however late: an answer at 5 s replaces the
+  miss shown at 4 s. A failed attempt ends the test at once, failed for good;
+  it is not tried again (a failed attempt used to be tried again at every mark, up to three
+  pings per tap).
+  A test asked for while a test of the same outbound runs (the cycle's, or an earlier tap) joins
+  it and takes its result: one ping at a time per outbound. Two at once pinged the proxy twice,
+  and the one that ended last wrote the result, so a late failure replaced a fresh answer. A
+  group's new selection is not tested again when it was measured in the last 15 s: under load,
+  that second ping read 2549 ms for a 59 ms member and the group moved on.
+- The log says why every test runs and what every lowest-delay group decides: lines prefixed
+  `MONITORING` (test, result, cycle, the stages of a staged test) and `LOWEST` (the member kept
+  or taken, with the fastest one and the reason), at the info level.
+  The first mark is for an outbound nothing is known of yet: no result of this run, or only the
+  one cached from the previous run. An outbound that worked in this run keeps its result past
+  it, instead of showing as unavailable after one slow answer, and its stages start at the
+  second mark (3 s, then the 10 s deadline).
+  Groups never see the miss, only the last confirmed result, so a balancer does not take a slow
+  member for dead, move away from it and cut its connections, on a miss its next attempt answers.
+- A test's delay is published as soon as the URL test answers. The IP lookup that follows it,
+  which can take as long again, brings the IP information when it is done.
+- When the network changes, every outbound is tested again 2 seconds after the last change.
+  A test broken by the network reset runs again.
+- A test that has not returned after three times `url_test_timeout` plus 2 seconds (an outbound
+  whose dial ignores its deadline, as one into a native library may) counts as failed, and its
+  worker goes on. Otherwise a few such outbounds would hold every worker, and the cycle, for
+  good, and nothing would be tested again.
+- A DNS tunnel (`dnstt`, `masterdns`, `soar`) gets three times every limit: `url_test_timeout`,
+  the marks of a test asked for, and the time before a test that has not returned counts as
+  failed. So does a group that selects one, and an outbound that dials through one. Its requests
+  go inside DNS queries through recursive resolvers, and its server looks up the test URL's host,
+  so a working one can take longer than a proxy's test may.
+
+### URLs
+
+The tests use the first address in `urls`. If a whole cycle has no successful test, the cycle
+runs again with the next address, until one works or the list ends. The address that worked is
+used from then on.
+
+### Saved results
+
+Results are saved in the cache file and loaded at the next start. A loaded result is marked as
+"from cache" until the outbound is tested again. The balancer adds 20,000 ms to such results,
+so a fresh test wins.
+
+The IP information is loaded too, so the app can show the last run's exit IP and country before
+any test. It stays marked as from the cache (`IpInfoFromCache`) until an IP lookup of this run
+succeeds; a failed test does not change it. The exit IP of WARP, Psiphon or a rotating proxy can
+change between runs, so the app should show such an IP as not confirmed yet.
+
+A proxy with no IP information of its own, from the cache or this run, takes the country of the
+first flag in its name, as cached IP information with only the country: `🇺🇸 128 - Hysteria2/QUIC`
+shows as in the US from the start. The IP lookup replaces it, as it replaces any cached
+information.
+
+A failed test keeps its error in the result (`Error`), so the app can say why the proxy failed:
+a refused handshake, a timeout, a DNS failure. A test that answers clears it. An outbound that is
+not ready is not tested, so it has no test error; WARP and MASQUE say why they are not ready
+through `adapter.StatusError` instead (a refused registration, a tunnel that does not connect).
+
+Groups that subscribe to monitoring get one update for a burst of results, after
+`debounce_window`.
+
+### IP information services
+
+If `ipinfo_url` is set, it is tried first. It must return JSON like ipapi.co's, with fields such
+as `ip`, `country_code`, `region`, `city`, `asn` and `org`. If it fails, these services are
+tried in turn, starting from a random one:
+
+- ipapi.co
+- ip-api.com
+- ipinfo.io
+- api.ip.sb
+- ipwho.is
+- api.country.is
+- api.my-ip.io
+- ipleak.net
+
+When every one of them fails, as they do on a busy network where they rate-limit or time out,
+Cloudflare's own `cloudflare.com/cdn-cgi/trace` is asked, along with api.country.is and
+api.my-ip.io: it answers the address and the country only, with no rate limit.
+
+## Configuration
+
+```json
+{
+  "experimental": {
+    "monitoring": {
+      "interval": "5m",
+      "urls": [
+        "https://www.gstatic.com/generate_204",
+        "https://cp.cloudflare.com"
+      ],
+      "url_test_timeout": "5s",
+      "on_demand_timeouts": ["2s", "4s", "10s"],
+      "idle_timeout": "10m"
+    }
+  }
+}
+```
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `interval` | duration | `5m` | How often outbounds are tested. |
+| `urls` | list of strings | `["https://www.gstatic.com/generate_204"]` | Test addresses, in order of preference. |
+| `ipinfo_url` | string | `""` | An IP information service to try first, for example from your subscription. |
+| `verify_ipv6` | bool | `false` | After each outbound's URL test, the same URL is fetched once more over the host's IPv6 address through it, once per run, to learn whether the outbound carries IPv6; see [IPv6 by outbound](../dns/ipv6-by-outbound.en.md). |
+| `ipv6_declared` | object, tag to bool | | Outbounds whose IPv6 the link declared (`ipv6=1`, `ipv6=0`); known from the start. |
+| `measure_jitter` | bool | `false` | After each outbound's URL test answers, one more connection through it carries six HEAD requests to the same URL one after another; the mean difference between consecutive round trips, the first left out for its handshake, is the outbound's jitter (saved with its results), for a [balancer](balancer.en.md) with `jitter_weight`. When it cannot be measured (the server closes the connection), the last jitter stays. Off by default: a connection and a few requests more per test. |
+| `ipv6_probe` | | | Retired, no effect. |
+| `workers` | int | `10` | Tests that run at once. |
+| `url_test_timeout` | duration | `5s` | Longest time for one test of the cycle, and for one IP information request. |
+| `keep_top` | object | | Use only the fastest few of the lazy outbounds; see [lazy outbounds and keep top](keep-top.en.md). |
+| `on_demand_timeouts` | list of durations | `["2s", "4s", "10s"]` | The marks of a test asked for, one attempt: being tested at the first ones with no answer, unavailable for now at the one before the last, which is the deadline; both tentative. The first mark is skipped for an outbound that worked in this run. |
+| `idle_timeout` | duration | `10m` | Stop testing after this long with no connections. |
+| `debounce_window` | duration | `500ms` | How long to collect results before groups get an update. |
+
+The IP information services see a request from the exit IP address of each outbound.
+
+A hot reload changes `interval`, `idle_timeout` and `measure_jitter` on the running monitoring,
+with `keep_top`; the other fields need a restart. A new interval starts from the reload: the next
+cycle comes one new interval later. Turning `measure_jitter` on tests every outbound again at
+once, so a balancer with `jitter_weight` has a jitter to rank by; turning it off keeps the
+results. hiddify-app's auto select goals set these three (gaming: every minute, with jitter), so
+switching goal no longer restarts the core (hiddify-app #2522).
+
+## See also
+
+- [Balancer](balancer.en.md)
+- [Fallback](fallback.en.md)
+- [Psiphon](../protocols/psiphon.en.md)
+- [DNSTT](../protocols/dnstt.en.md)

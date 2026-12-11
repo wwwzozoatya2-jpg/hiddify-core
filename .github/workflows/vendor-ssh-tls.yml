@@ -2,13 +2,22 @@ name: Vendor submodules with the SSH-over-TLS patch
 
 # Turns the two submodules into plain directories in this fork, with one change: the SSH outbound
 # gains a TLS layer, used only when the link asks for it. Everything else stays at the pinned
-# commit, and the run prints the proof: the submodule HEADs, the changed-file list, and the
-# sha256 of every file this touched.
+# commit, and the run prints the proof: the cloned HEADs, the changed-file list, and the sha256 of
+# every file this touched.
+#
+# The trees are cloned here rather than checked out as submodules, because an earlier vendoring
+# left gitlinks with no .gitmodules behind and `git submodule` cannot run against that.
 on:
   workflow_dispatch:
 
 permissions:
   contents: write
+
+env:
+  SINGBOX_URL: https://github.com/hiddify/hiddify-sing-box
+  SINGBOX_SHA: e4ec26bfb0fc0f2ff189612326e26070e8abe815
+  RAY2SING_URL: https://github.com/hiddify/ray2sing
+  RAY2SING_SHA: d92533c76437c5897fbc0acb5242380fef28a96f
 
 jobs:
   vendor:
@@ -17,12 +26,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: false
+          fetch-depth: 1
 
-      - name: Submodules at the pinned commits
+      - name: Clone the trees at the pinned commits
         run: |
+          set -e
           git config --global url."https://github.com/".insteadOf "git@github.com:"
-          git submodule sync --recursive
-          git submodule update --init --recursive
+          git rm -r --cached -q hiddify-sing-box ray2sing || true
+          rm -rf hiddify-sing-box ray2sing .gitmodules
+          git clone -q "$SINGBOX_URL" hiddify-sing-box
+          git -C hiddify-sing-box checkout -q "$SINGBOX_SHA"
+          git -C hiddify-sing-box submodule update --init --recursive -q || true
+          git clone -q "$RAY2SING_URL" ray2sing
+          git -C ray2sing checkout -q "$RAY2SING_SHA"
           echo "SINGBOX_HEAD=$(git -C hiddify-sing-box rev-parse HEAD)"
           echo "RAY2SING_HEAD=$(git -C ray2sing rev-parse HEAD)"
 
@@ -31,24 +47,22 @@ jobs:
 
       - name: Prove only the intended files changed
         run: |
-          echo "== sing-box HEAD $(git -C hiddify-sing-box rev-parse HEAD)"
+          echo "== sing-box $(git -C hiddify-sing-box rev-parse HEAD)"
           git -C hiddify-sing-box status --porcelain
-          echo "== ray2sing HEAD $(git -C ray2sing rev-parse HEAD)"
+          echo "== ray2sing $(git -C ray2sing rev-parse HEAD)"
           git -C ray2sing status --porcelain
-          sha256sum hiddify-sing-box/option/ssh.go hiddify-sing-box/protocol/ssh/outbound.go
+          sha256sum hiddify-sing-box/option/ssh.go hiddify-sing-box/protocol/ssh/outbound.go ray2sing/ray2sing/ssh.go
 
-      - name: Vendor the trees and commit
+      - name: Strip every git dir and submodule file, then commit plain files
         run: |
           set -e
-          git rm --cached -r -q hiddify-sing-box ray2sing
-          # every nested submodule too: their gitlinks would otherwise stay in the tree with no
-          # url to fetch them from, and the core build fails on that
           find hiddify-sing-box ray2sing -name .git -prune -exec rm -rf {} + 2>/dev/null || true
           find hiddify-sing-box ray2sing -name .gitmodules -delete
           rm -f .gitmodules
+          git add -A
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
           git commit -q -m "Vendor the submodules at their pinned commits, with SSH-over-TLS in the SSH outbound"
           git push
           echo "vendored commit $(git rev-parse HEAD)"
+          git ls-files -s | awk '$1=="160000"{print "STILL A GITLINK: "$4}'
